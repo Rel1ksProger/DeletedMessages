@@ -5,15 +5,15 @@ __id__ = "deleted_messages"
 __name__ = "Deleted & Edited Messages"
 __description__ = "Кеш удалённых и изменённых сообщений, дневной лимит, BottomSheet, Bulletins"
 __author__ = "Rel1ksProger"
-__version__ = "1.0.0"
-__app_version__ = ">=13.1.1"
-__sdk_version__ = ">=1.4.4.3"
+__version__ = "1.1.0"
+__app_version__ = ">=13.2.2"
+__sdk_version__ = ">=1.4.6.5"
 __category__ = "chats"
 
 import time
 import datetime
 
-from base_plugin import BasePlugin, HookResult, HookStrategy
+from base_plugin import BasePlugin, HookResult
 from ui.bulletin import BulletinHelper
 from ui.settings import Header, Switch, Input, Text, Divider
 from org.telegram.ui.ActionBar import BottomSheet, Theme
@@ -21,9 +21,10 @@ from org.telegram.messenger import AndroidUtilities
 from android.widget import LinearLayout, TextView
 
 # ----------------------------- хранилище -----------------------------
-_cache = {}          # dialog_id -> list[dict]  (удалённые и изменённые)
+_cache = {}          # dialog_id -> list[dict]
 _daily_stats = {}    # dialog_id -> {"date": "YYYY-MM-DD", "count": int}
-_max_daily_limit = 1000  # Жёсткий потолок (10-1000)
+_edit_history = {}   # (dialog_id, msg_id) -> {"text": str, "media": str}
+_max_daily_limit = 1000
 
 
 def _get_today_str():
@@ -31,7 +32,6 @@ def _get_today_str():
 
 
 def _check_and_reset_daily(dialog_id):
-    """Сбрасывает счётчик, если наступил новый день."""
     today = _get_today_str()
     stats = _daily_stats.get(dialog_id)
     if stats is None or stats["date"] != today:
@@ -40,40 +40,38 @@ def _check_and_reset_daily(dialog_id):
 
 
 def _add_to_cache(dialog_id, record, event_type="deleted"):
-    """Добавляет запись с учётом дневного лимита."""
     stats = _check_and_reset_daily(dialog_id)
     if stats["count"] >= _max_daily_limit:
         return False
     stats["count"] += 1
-
-    record["event"] = event_type  # "deleted" или "edited"
+    record["event"] = event_type
     lst = _cache.setdefault(dialog_id, [])
     lst.insert(0, record)
-    while len(lst) > 500:  # Ограничение размера для BottomSheet
+    while len(lst) > 500:
         lst.pop()
     return True
 
 
 def _determine_media_type(msg):
+    """Возвращает тип медиа или None, если контента нет."""
     if getattr(msg, "isSticker", False): return "STICKER"
     if getattr(msg, "isPhoto", False): return "PHOTO"
     if getattr(msg, "isVideo", False): return "VIDEO"
     if getattr(msg, "isVoice", False) or getattr(msg, "isMusic", False): return "AUDIO"
     if getattr(msg, "isDocument", False): return "DOCUMENT"
     if getattr(msg, "messageText", None): return "TEXT"
-    return "OTHER"
+    return None  # ← важно: возвращаем None для пустых сообщений
 
 
 class DeletedMessagesPlugin(BasePlugin):
     def on_plugin_load(self):
         self.logger.info("DeletedMessages loaded")
-        # Регистрируем хук на обновления Telegram (удаление + редактирование)
+        # Регистрация хуков для удаления и редактирования (TL-апдейты)
         self.add_hook("TL_updateDeleteMessages")
         self.add_hook("TL_updateDeleteChannelMessages")
         self.add_hook("TL_updateEditMessage")
         self.add_hook("TL_updateEditChannelMessage")
 
-    # -------- обработчик обновлений --------
     def on_update_hook(self, update_name, account, update) -> HookResult:
         try:
             if update_name in ("TL_updateDeleteMessages", "TL_updateDeleteChannelMessages"):
@@ -85,14 +83,12 @@ class DeletedMessagesPlugin(BasePlugin):
         return HookResult()  # не вмешиваемся в обработку
 
     def _handle_delete(self, update, account):
-        """Извлекает сообщения из апдейта удаления."""
         messages = getattr(update, "messages", None) or getattr(update, "message", None)
         if not messages:
             return
         if not isinstance(messages, (list, tuple)):
             messages = [messages]
 
-        # Определяем dialog_id (из первого сообщения или channel_id)
         dialog_id = None
         for msg in messages:
             if hasattr(msg, "dialog_id"):
@@ -109,7 +105,7 @@ class DeletedMessagesPlugin(BasePlugin):
             record = {
                 "sender": self._get_sender_name(msg, account),
                 "time": time.time(),
-                "media": _determine_media_type(msg),
+                "media": _determine_media_type(msg) or "OTHER",
                 "preview": (getattr(msg, "message", "") or "")[:100],
                 "msg_id": getattr(msg, "id", 0),
             }
@@ -121,7 +117,6 @@ class DeletedMessagesPlugin(BasePlugin):
                 break
 
     def _handle_edit(self, update, account):
-        """Извлекает сообщение из апдейта редактирования."""
         message = getattr(update, "message", None)
         if not message:
             return
@@ -129,12 +124,28 @@ class DeletedMessagesPlugin(BasePlugin):
         if dialog_id is None:
             return
 
+        # 🔍 Строгая проверка: только реальные изменения с контентом
+        media_type = _determine_media_type(message)
+        text = (getattr(message, "message", "") or "").strip()
+        if media_type is None and not text:
+            return  # пустое сообщение — игнорируем
+
+        msg_id = getattr(message, "id", 0)
+        key = (dialog_id, msg_id)
+        prev = _edit_history.get(key)
+
+        # Если текст и тип медиа совпадают с предыдущим — это не реальное изменение
+        if prev and prev.get("text") == text and prev.get("media") == (media_type or "OTHER"):
+            return
+
+        _edit_history[key] = {"text": text, "media": media_type or "OTHER"}
+
         record = {
             "sender": self._get_sender_name(message, account),
             "time": time.time(),
-            "media": _determine_media_type(message),
-            "preview": (getattr(message, "message", "") or "")[:100],
-            "msg_id": getattr(message, "id", 0),
+            "media": media_type or "OTHER",
+            "preview": text[:100],
+            "msg_id": msg_id,
         }
         if _add_to_cache(dialog_id, record, "edited"):
             if self.get_setting("show_toast", True):
@@ -143,13 +154,11 @@ class DeletedMessagesPlugin(BasePlugin):
             BulletinHelper.show_error("Дневной лимит исчерпан")
 
     def _get_sender_name(self, msg, account):
-        """Пытается получить имя отправителя."""
         try:
-            from client_utils import get_messages_controller
-            controller = get_messages_controller(account)
             sender_id = getattr(msg, "sender_id", None)
-            if sender_id and controller:
-                user = controller.getUser(sender_id)
+            if sender_id:
+                client = self.client(account)
+                user = client.get_user(sender_id)
                 if user:
                     return user.first_name or user.username or str(sender_id)
         except Exception:
@@ -246,6 +255,7 @@ class DeletedMessagesPlugin(BasePlugin):
     def clear_all(self):
         _cache.clear()
         _daily_stats.clear()
+        _edit_history.clear()
 
     # -------- Настройки --------
     def create_settings(self):
